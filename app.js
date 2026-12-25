@@ -131,12 +131,46 @@ function loadState() {
 let state = loadState();
 let abortController = null;
 let editingMessageId = null;
+let pendingImages = [];
+const MAX_PENDING_IMAGES = 3;
+
+function pruneOldestImage() {
+  let oldestMsg = null;
+  for (const t of state.threads) {
+    for (const m of t.messages) {
+      if (Array.isArray(m.images) && m.images.length) {
+        if (!oldestMsg || (m.ts || 0) < (oldestMsg.ts || 0)) {
+          oldestMsg = m;
+        }
+      }
+    }
+  }
+  if (oldestMsg) {
+    delete oldestMsg.images;
+    return true;
+  }
+  return false;
+}
 
 function saveState() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
-    showToast('Storage full — consider exporting a backup.');
+    // Free space by trimming oldest stored images before giving up
+    let pruned = false;
+    while (pruneOldestImage()) {
+      pruned = true;
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        showToast('Trimmed older cached images to free storage');
+        return;
+      } catch {
+        // Keep pruning until it fits
+      }
+    }
+    if (!pruned) {
+      showToast('Storage full — consider exporting a backup.');
+    }
   }
 }
 
@@ -153,6 +187,11 @@ const els = {
   chatStream: $('chat-stream'),
   composerForm: $('composer-form'),
   composerInput: $('composer-input'),
+  pendingImages: $('pending-images'),
+  btnAttachImage: $('btn-attach-image'),
+  fileAttachImage: $('file-attach-image'),
+  imageLightbox: $('image-lightbox'),
+  lightboxImg: $('lightbox-img'),
   btnSend: $('btn-send'),
   btnAsterisk: $('btn-insert-asterisk'),
   btnThreads: $('btn-threads'),
@@ -406,15 +445,32 @@ function renderChat(scrollToBottom = true) {
       wrap.append(ta, btns);
       bubble.appendChild(wrap);
     } else {
-      const body = document.createElement('div');
-      body.className = 'msg-body';
+      if (Array.isArray(msg.images) && msg.images.length) {
+        const imgGrid = document.createElement('div');
+        imgGrid.className = 'msg-images';
+        msg.images.forEach((img) => {
+          const el = document.createElement('img');
+          el.className = 'msg-img-thumb';
+          el.src = img.dataUrl;
+          el.alt = img.name || 'Attached image';
+          el.loading = 'lazy';
+          el.onclick = () => openLightbox(img.dataUrl);
+          imgGrid.appendChild(el);
+        });
+        bubble.appendChild(imgGrid);
+      }
       const text = getMessageText(msg);
       if (msg.streaming && !text) {
+        const body = document.createElement('div');
+        body.className = 'msg-body';
         body.innerHTML = '<div class="typing-dots"><span></span><span></span><span></span></div>';
-      } else {
+        bubble.appendChild(body);
+      } else if (text) {
+        const body = document.createElement('div');
+        body.className = 'msg-body';
         body.innerHTML = formatRoleplayText(text, char);
+        bubble.appendChild(body);
       }
-      bubble.appendChild(body);
     }
 
     row.appendChild(bubble);
@@ -522,16 +578,44 @@ function buildApiMessages(char, thread, limit) {
   }
 
   const recent = thread.messages.slice(-limit);
-  recent.forEach((m) => {
-    const content = applyMacros(getMessageText(m), char).trim();
-    if (content) {
-      messages.push({ role: m.role, content });
+  // Keep images on up to the 3 most recent image-bearing messages to stay fast and under payload limits
+  const imageMsgIndices = new Set();
+  for (let i = recent.length - 1; i >= 0 && imageMsgIndices.size < 3; i--) {
+    if (Array.isArray(recent[i].images) && recent[i].images.length) {
+      imageMsgIndices.add(i);
+    }
+  }
+
+  let hasImages = false;
+  recent.forEach((m, idx) => {
+    const text = applyMacros(getMessageText(m), char).trim();
+    const includeImages = imageMsgIndices.has(idx) && m.role === 'user';
+    if (includeImages) {
+      hasImages = true;
+      const contentParts = [];
+      if (text) {
+        contentParts.push({ type: 'text', text });
+      } else {
+        contentParts.push({ type: 'text', text: 'Describe or react to this image in character.' });
+      }
+      m.images.forEach((img) => {
+        contentParts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
+      });
+      messages.push({ role: m.role, content: contentParts });
+    } else if (text) {
+      messages.push({ role: m.role, content: text });
     }
   });
-  return messages;
+  return { messages, hasImages };
 }
 
-function generateDemoReply(char, userPrompt) {
+function generateDemoReply(char, userPrompt, imageCount = 0) {
+  if (imageCount > 0) {
+    return applyMacros(
+      `*Studies the ${imageCount === 1 ? 'image' : `${imageCount} images`} you shared, eyebrows lifting with interest.* "Got your ${imageCount === 1 ? 'image' : 'images'}, {{user}}! In Demo Mode I can't actually inspect pixels yet—switch off Demo Mode with a vision-capable model (like \`openrouter/free\` or \`google/gemma-4-31b-it:free\`) and I'll be able to see everything in it."`,
+      char
+    );
+  }
   const snippet = userPrompt ? userPrompt.slice(0, 70).replace(/\s+/g, ' ') : 'the quiet pause';
   const replies = [
     `*Listens closely as the scene shifts around ${snippet}, tilting their head with a spark of curiosity.* "That changes things, {{user}}. Tell me what you want to do next—and whenever you're ready for live AI responses, tap **Model** below to add a free OpenRouter, Groq, or Ollama endpoint."`,
@@ -556,7 +640,7 @@ async function runGeneration(targetMsg) {
   abortController = new AbortController();
   setGeneratingUI(true);
 
-  const historyMessages = buildApiMessages(
+  const { messages: historyMessages, hasImages } = buildApiMessages(
     char,
     { ...thread, messages: thread.messages.slice(0, -1) },
     Number(state.settings.contextMessages) || 24
@@ -565,7 +649,11 @@ async function runGeneration(targetMsg) {
   // Demo Mode fallback
   if (state.settings.demoMode) {
     const lastUser = [...thread.messages].reverse().find((m) => m.role === 'user');
-    const fullReply = generateDemoReply(char, lastUser ? getMessageText(lastUser) : '');
+    const fullReply = generateDemoReply(
+      char,
+      lastUser ? getMessageText(lastUser) : '',
+      lastUser?.images?.length || 0
+    );
     let built = '';
     const words = fullReply.split(' ');
     try {
@@ -679,9 +767,12 @@ async function runGeneration(targetMsg) {
         setMessageText(targetMsg, '*Generation stopped.*');
       }
     } else {
+      const visionHint = hasImages
+        ? '\n\n*Tip:* This model may not support image inputs. Try `openrouter/free`, `google/gemma-4-31b-it:free`, or `nvidia/nemotron-3.5-super-vl:free` in the **Model** tab.'
+        : '';
       setMessageText(
         targetMsg,
-        `*Connection error:* ${err.message}\n\nCheck your endpoint URL, API key, model ID, or CORS settings in the **Model** tab.`
+        `*Connection error:* ${err.message}${visionHint}\n\nCheck your endpoint URL, API key, model ID, or CORS settings in the **Model** tab.`
       );
     }
   } finally {
@@ -701,20 +792,28 @@ async function sendUserMessage() {
   }
 
   const text = els.composerInput.value.trim();
-  if (!text) return;
+  if (!text && !pendingImages.length) return;
 
   const thread = getActiveThread();
   if (thread.title === 'New Scene' || thread.title === 'Opening Scene') {
-    thread.title = text.slice(0, 38) + (text.length > 38 ? '…' : '');
+    const label = text || 'Shared Image';
+    thread.title = label.slice(0, 38) + (label.length > 38 ? '…' : '');
   }
 
-  thread.messages.push({
+  const userMsg = {
     id: uid('msg'),
     role: 'user',
     variants: [text],
     activeVariant: 0,
     ts: Date.now(),
-  });
+  };
+  if (pendingImages.length) {
+    userMsg.images = pendingImages.map((img) => ({ dataUrl: img.dataUrl, name: img.name }));
+  }
+  thread.messages.push(userMsg);
+
+  pendingImages = [];
+  renderPendingImages();
 
   const assistantMsg = {
     id: uid('msg'),
@@ -1320,6 +1419,112 @@ els.btnResetAll.addEventListener('click', () => {
   renderCharacterList();
   renderChat(true);
   showToast('Reset complete');
+});
+
+// Image Attachments (client-side compression for fast uploads & localStorage safety)
+function openLightbox(src) {
+  els.lightboxImg.src = src;
+  els.imageLightbox.classList.add('open');
+}
+
+els.imageLightbox.addEventListener('click', () => {
+  els.imageLightbox.classList.remove('open');
+  els.lightboxImg.src = '';
+});
+
+function renderPendingImages() {
+  els.pendingImages.innerHTML = '';
+  els.pendingImages.classList.toggle('has-items', pendingImages.length > 0);
+  pendingImages.forEach((img, idx) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'pending-thumb';
+    const el = document.createElement('img');
+    el.src = img.dataUrl;
+    el.alt = img.name || 'Attachment';
+    el.onclick = () => openLightbox(img.dataUrl);
+
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'pending-thumb-remove';
+    rm.textContent = '×';
+    rm.setAttribute('aria-label', 'Remove image');
+    rm.onclick = () => {
+      pendingImages.splice(idx, 1);
+      renderPendingImages();
+    };
+
+    wrap.append(el, rm);
+    els.pendingImages.appendChild(wrap);
+  });
+}
+
+function compressImageFile(file, maxDim = 1024, quality = 0.78) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read file'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image file'));
+      img.onload = () => {
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          if (width >= height) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          } else {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        resolve({ dataUrl, name: file.name || 'image.jpg' });
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addImageFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f.type.startsWith('image/'));
+  if (!files.length) return;
+  const remaining = MAX_PENDING_IMAGES - pendingImages.length;
+  if (remaining <= 0) {
+    showToast(`Up to ${MAX_PENDING_IMAGES} images per message`);
+    return;
+  }
+  const toProcess = files.slice(0, remaining);
+  for (const file of toProcess) {
+    try {
+      const compressed = await compressImageFile(file);
+      pendingImages.push(compressed);
+    } catch {
+      showToast(`Skipped unreadable image: ${file.name}`);
+    }
+  }
+  renderPendingImages();
+}
+
+els.btnAttachImage.addEventListener('click', () => els.fileAttachImage.click());
+els.fileAttachImage.addEventListener('change', async (e) => {
+  await addImageFiles(e.target.files);
+  e.target.value = '';
+});
+
+els.composerInput.addEventListener('paste', async (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const imgFiles = items
+    .filter((item) => item.type.startsWith('image/'))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (imgFiles.length) {
+    await addImageFiles(imgFiles);
+  }
 });
 
 // Service Worker Registration
