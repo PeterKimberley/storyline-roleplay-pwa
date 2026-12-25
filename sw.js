@@ -1,4 +1,4 @@
-const CACHE_NAME = 'storyline-pwa-v1';
+const CACHE_NAME = 'storyline-pwa-v2';
 const APP_SHELL = [
   './',
   './index.html',

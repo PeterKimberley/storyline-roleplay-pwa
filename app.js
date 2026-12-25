@@ -3,7 +3,7 @@ const STORAGE_KEY = 'storyline_pwa_state_v1';
 const PROVIDER_PRESETS = {
   openrouter: {
     baseUrl: 'https://openrouter.ai/api/v1',
-    model: 'meta-llama/llama-3.3-70b-instruct:free',
+    model: 'openrouter/free',
   },
   groq: {
     baseUrl: 'https://api.groq.com/openai/v1',
@@ -111,11 +111,15 @@ function loadState() {
     if (!raw) return createDefaultState();
     const parsed = JSON.parse(raw);
     const fallback = createDefaultState();
+    const mergedSettings = { ...fallback.settings, ...(parsed.settings || {}) };
+    if (mergedSettings.model === 'meta-llama/llama-3.3-70b-instruct:free') {
+      mergedSettings.model = 'openrouter/free';
+    }
     return {
       ...fallback,
       ...parsed,
       persona: { ...fallback.persona, ...(parsed.persona || {}) },
-      settings: { ...fallback.settings, ...(parsed.settings || {}) },
+      settings: mergedSettings,
       characters: Array.isArray(parsed.characters) && parsed.characters.length ? parsed.characters : fallback.characters,
       threads: Array.isArray(parsed.threads) && parsed.threads.length ? parsed.threads : fallback.threads,
     };
@@ -1016,21 +1020,49 @@ function bindSettingsListeners() {
       const res = await fetch(`${baseUrl}/models`, { headers });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
-      const models = (json.data || json.models || [])
+      const rawModels = (json.data || json.models || [])
         .map((m) => m.id || m.name)
-        .filter(Boolean)
-        .sort();
-      if (!models.length) throw new Error('No models listed');
+        .filter(Boolean);
+      if (!rawModels.length) throw new Error('No models listed');
 
-      els.cfgModelSelect.innerHTML = models
-        .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
-        .join('');
-      if (models.includes(state.settings.model)) {
+      const isFree = (id) => id === 'openrouter/free' || id.endsWith(':free');
+      const freeModels = rawModels.filter(isFree).sort((a, b) => {
+        if (a === 'openrouter/free') return -1;
+        if (b === 'openrouter/free') return 1;
+        return a.localeCompare(b);
+      });
+      const otherModels = rawModels.filter((id) => !isFree(id)).sort();
+
+      if (freeModels.length && otherModels.length) {
+        els.cfgModelSelect.innerHTML =
+          `<optgroup label="Free Models ($0)">${freeModels
+            .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
+            .join('')}</optgroup>` +
+          `<optgroup label="Other Models">${otherModels
+            .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
+            .join('')}</optgroup>`;
+      } else {
+        const sorted = [...freeModels, ...otherModels];
+        els.cfgModelSelect.innerHTML = sorted
+          .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
+          .join('');
+      }
+
+      const allIds = [...freeModels, ...otherModels];
+      if (allIds.includes(state.settings.model)) {
         els.cfgModelSelect.value = state.settings.model;
+      } else if (freeModels.length) {
+        state.settings.model = freeModels[0];
+        els.cfgModel.value = freeModels[0];
+        els.cfgModelSelect.value = freeModels[0];
+        saveState();
+        renderHeader();
       }
       els.fetchedModelsWrap.style.display = 'flex';
       els.connStatus.className = 'status-pill ok';
-      els.connStatus.textContent = `Loaded ${models.length} models from endpoint.`;
+      els.connStatus.textContent = freeModels.length
+        ? `Loaded ${freeModels.length} free models (${allIds.length} total).`
+        : `Loaded ${allIds.length} models from endpoint.`;
     } catch (err) {
       els.connStatus.className = 'status-pill err';
       els.connStatus.textContent = `Could not fetch models: ${err.message}`;
