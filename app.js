@@ -1491,7 +1491,9 @@ function compressImageFile(file, maxDim = 1024, quality = 0.78) {
 }
 
 async function addImageFiles(fileList) {
-  const files = Array.from(fileList || []).filter((f) => f.type.startsWith('image/'));
+  const files = Array.from(fileList || []).filter(
+    (f) => !f.type || f.type.startsWith('image/')
+  );
   if (!files.length) return;
   const remaining = MAX_PENDING_IMAGES - pendingImages.length;
   if (remaining <= 0) {
@@ -1499,18 +1501,22 @@ async function addImageFiles(fileList) {
     return;
   }
   const toProcess = files.slice(0, remaining);
+  let added = 0;
   for (const file of toProcess) {
     try {
       const compressed = await compressImageFile(file);
       pendingImages.push(compressed);
+      added++;
     } catch {
       showToast(`Skipped unreadable image: ${file.name}`);
     }
   }
   renderPendingImages();
+  if (added > 0) {
+    showToast(`Attached ${added} image${added === 1 ? '' : 's'}`);
+  }
 }
 
-els.btnAttachImage.addEventListener('click', () => els.fileAttachImage.click());
 els.fileAttachImage.addEventListener('change', async (e) => {
   await addImageFiles(e.target.files);
   e.target.value = '';
